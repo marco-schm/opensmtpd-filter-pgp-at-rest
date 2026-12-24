@@ -11,10 +11,7 @@ import (
 
 func TestProtectedHeaderSignals(t *testing.T) {
 	for _, input := range []string{"", "text/plain; charset=utf-8", "multipart/alternative; boundary=example"} {
-		got, err := addHP(input)
-		if err != nil {
-			t.Fatal(err)
-		}
+		got := addHP(input)
 		_, params, err := mime.ParseMediaType(got)
 		if err != nil || params["protected-headers"] != "v1" || params["hp"] != "cipher" {
 			t.Fatalf("missing protected-header signal for %q: %q, %v", input, got, err)
@@ -62,8 +59,8 @@ func TestFakeEncryptionDoesNotBypass(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ok, err := encryptedPGPMIME(headers, body); ok || err == nil {
-			t.Fatalf("case %d bypassed: ok=%v err=%v", i, ok, err)
+		if ok, err := encryptedPGPMIME(headers, body); ok || err != nil {
+			t.Fatalf("case %d not treated as ordinary mail: ok=%v err=%v", i, ok, err)
 		}
 	}
 }

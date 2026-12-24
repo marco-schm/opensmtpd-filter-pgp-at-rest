@@ -13,6 +13,7 @@ import (
 type Recipient struct {
 	KeyFile     string `json:"key_file"`
 	Fingerprint string `json:"fingerprint"`
+	key         []byte // certificate pinned in memory at startup
 }
 
 type Config struct {
@@ -74,7 +75,7 @@ func loadConfig(path string) (Config, error) {
 	c.keys = make(map[string]Recipient, len(c.Recipients))
 	for address, recipient := range c.Recipients {
 		a := strings.ToLower(strings.TrimSpace(address))
-		if a == "" || strings.ContainsAny(a, "\r\n|<>") || !strings.Contains(a, "@") || len(a) > 254 {
+		if a == "" || strings.ContainsAny(a, "\r\n|<>") || !unambiguousAddress(a) {
 			return c, fmt.Errorf("invalid recipient address %q", address)
 		}
 		if _, exists := c.keys[a]; exists {
@@ -96,17 +97,32 @@ func loadConfig(path string) (Config, error) {
 	return c, nil
 }
 
+// maxAddressLen is the longest address smtpd reports in tx-rcpt. It silently
+// omits the report for anything longer.
+const maxAddressLen = 254
+
+// unambiguousAddress reports whether smtpd delivers to exactly the address it
+// reports. smtpd strips everything up to the first colon of the local part and
+// appends the listener hostname when the domain is missing, but reports the
+// address as the client typed it.
+func unambiguousAddress(address string) bool {
+	at := strings.LastIndexByte(address, '@')
+	return at > 0 && at < len(address)-1 && len(address) <= maxAddressLen &&
+		!strings.Contains(address[:at], ":")
+}
+
 // selectRecipient distinguishes a configured key from an unknown address in a
-// domain whose storage policy requires encryption for every mailbox.
+// domain whose storage policy requires encryption for every mailbox. Ambiguous
+// addresses are reported as protected without a key, so that they fail closed.
 func (c Config) selectRecipient(address string) (Recipient, bool, bool) {
+	if !unambiguousAddress(address) {
+		return Recipient{}, true, false
+	}
 	address = strings.ToLower(address)
 	if r, ok := c.keys[address]; ok {
 		return r, true, true
 	}
 	at := strings.LastIndexByte(address, '@')
-	if at < 1 {
-		return Recipient{}, false, false
-	}
 	if c.SubAddrDelimiter != "" {
 		if pos := strings.Index(address[:at], c.SubAddrDelimiter); pos >= 0 {
 			base := address[:pos] + address[at:]

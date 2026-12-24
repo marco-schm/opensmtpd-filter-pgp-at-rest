@@ -13,11 +13,16 @@ An OpenSMTPD 0.7/0.8 filter that encrypts incoming messages for configured envel
 | Unconfigured recipients outside protected domains | Pass through unchanged |
 | Protected and unprotected recipients together | Reject; sender must split the transaction |
 | Protected domain recipient without a key | Temporarily reject |
-| Missing key, malformed MIME, size limit, or crypto failure | Reject without emitting plaintext DATA for that protected transaction |
+| Recipient without a domain, with a source route, or longer than 254 bytes | Reject at `RCPT TO`, for all domains |
+| Missing key, malformed or ambiguous message headers, size limit, or crypto failure | Reject without emitting plaintext DATA for that protected transaction |
 
-Recipient selection uses accepted SMTP envelope recipients, not the `To:` header. `subaddress_delimiter` can map `alice+tag@example.org` to `alice@example.org`. The filter recognizes PGP/MIME, not S/MIME or inline PGP. A valid encrypted MIME envelope may be passed through even when it is encrypted to a different key; the filter has no private key with which to test decryptability. Already encrypted messages keep their existing visible subject.
+Recipient selection uses accepted SMTP envelope recipients, not the `To:` header. `subaddress_delimiter` can map `alice+tag@example.org` to `alice@example.org`. The filter recognizes PGP/MIME, not S/MIME or inline PGP. A valid encrypted MIME envelope may be passed through even when it is encrypted to a different key; the filter has no private key with which to test decryptability. Already encrypted messages keep their existing visible subject. Encrypted messages with any unrecognized text outside the ciphertext, including OpenPGP armor headers such as `Version:`, are encrypted again instead of passed through.
 
-The encrypted MIME root carries RFC 9788 `hp=cipher` and Thunderbird's `protected-headers=v1` marker. A mail client must support protected headers to show the original subject after decryption. The visible sender, recipient, routing headers, and delivery metadata remain visible.
+OpenSMTPD reports recipients as the client typed them, but strips source routes and completes missing domains before delivery. The filter therefore accepts only full addresses, so `RCPT TO:<postmaster>` needs a domain as well. It cannot see a recipient that another filter changes with `rewrite`; do not combine it with `rcpt-to` rewriting.
+
+The encrypted MIME root carries RFC 9788 `hp=cipher` and Thunderbird's `protected-headers=v1` marker. A mail client must support protected headers to show the original subject after decryption. The sender, recipients, and a fixed list of routing, threading, mailing list, and spam verdict headers remain visible. All other headers, such as `X-Spam-Report` or `User-Agent`, move inside the encrypted part. `Bcc` headers are removed.
+
+A message for several keys is encrypted with `--throw-keyids`, so recipients cannot identify each other from key IDs. The number of keys remains visible, and a mail client must support hidden recipients to decrypt such a message. GnuPG tries each available secret key; with several of them it can exit with status 2 although `DECRYPTION_OKAY` is reported.
 
 ## Build
 
@@ -37,7 +42,7 @@ After downloading an archive and `SHA256SUMS` into the same directory, verify it
 
 ## Configure
 
-Copy [config.example.json](config.example.json) to a root-owned file outside the repository. Replace the sample address, public key path, and fingerprint. Keep private keys **off the mail server**. The key file must contain exactly one public certificate with a usable encryption key. The filter validates the fingerprint and key state at startup and pins the public key for its lifetime; restart it after changing a key.
+Copy [config.example.json](config.example.json) to a root-owned file outside the repository. Replace the sample address, public key path, and fingerprint. Keep private keys **off the mail server**. The key file must contain exactly one public certificate with a usable encryption key. The filter validates the fingerprint and key state at startup and pins the public key in memory for its lifetime; restart it after changing a key.
 
 Protect public key files and every parent directory against writes by untrusted users. Keep a tested, separate backup of each recipient's private key and revocation certificate. Lost private keys make stored encrypted mail unrecoverable.
 
@@ -48,7 +53,7 @@ filter "pgp-at-rest" proc-exec "/usr/local/libexec/smtpd/opensmtpd-filter-pgp-at
 listen on all filter "pgp-at-rest"
 ```
 
-Set `protected_domains` for domains where unknown aliases must fail closed. Verify that every alias and rewritten address reaching a protected mailbox has a key mapping. Limit `max_bytes` and `max_sessions` to fit available memory. The filter buffers protected messages in memory and sends plaintext to GnuPG over stdin; it does not create a plaintext spool itself. The operating system may still swap process memory.
+Set `protected_domains` for domains where unknown aliases must fail closed. Verify that every alias and rewritten address reaching a protected mailbox has a key mapping. `max_bytes` limits one protected message; `max_bytes` × `max_sessions` limits the message data buffered for all sessions together. Idle sessions and unprotected mail do not count. When the total is reached, further protected messages are temporarily rejected. Encryption needs additional memory for copies of one message. The filter buffers protected messages in memory and sends plaintext to GnuPG over stdin; it does not create a plaintext spool itself. For each encryption, it writes the public keys to a private directory below `TMPDIR` and removes it afterwards. The operating system may still swap process memory.
 
 ## Before production use
 
