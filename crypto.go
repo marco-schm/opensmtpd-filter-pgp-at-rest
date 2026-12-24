@@ -7,23 +7,45 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 )
 
-type cryptoEngine struct{ binary, home string }
+type cryptoEngine struct{ binary string }
+
+// workspace writes the pinned certificates to a new private directory, which
+// also serves as the GnuPG home. It lives only for one GnuPG invocation because
+// periodic cleanup jobs delete long-lived files from the temporary directory.
+func workspace(recipients []Recipient) (home string, files []string, err error) {
+	home, err = os.MkdirTemp("", "pgp-at-rest-")
+	if err != nil {
+		return "", nil, err
+	}
+	for i, r := range recipients {
+		if len(r.key) == 0 {
+			os.RemoveAll(home)
+			return "", nil, errors.New("recipient key not loaded")
+		}
+		file := filepath.Join(home, fmt.Sprintf("recipient-%d.asc", i))
+		if err := os.WriteFile(file, r.key, 0600); err != nil {
+			os.RemoveAll(home)
+			return "", nil, err
+		}
+		files = append(files, file)
+	}
+	return home, files, nil
+}
 
 func (g cryptoEngine) validateKey(r Recipient) error {
-	info, err := os.Lstat(r.KeyFile)
+	home, files, err := workspace([]Recipient{r})
 	if err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 {
-		return errors.New("key file must be regular and not group/world writable")
-	}
+	defer os.RemoveAll(home)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, g.binary, "--homedir", g.home, "--no-options", "--batch", "--no-tty", "--no-keyring", "--with-colons", "--show-keys", r.KeyFile)
+	cmd := exec.CommandContext(ctx, g.binary, "--homedir", home, "--no-options", "--batch", "--no-tty", "--no-keyring", "--with-colons", "--show-keys", files[0])
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "LC_ALL=C"}
 	out, err := cmd.Output()
 	if err != nil {
@@ -83,11 +105,21 @@ func expired(value string, now int64) bool {
 }
 
 func (g cryptoEngine) encrypt(plain []byte, recipients []Recipient) ([]byte, error) {
+	home, files, err := workspace(recipients)
+	if err != nil {
+		return nil, fmt.Errorf("cannot prepare recipient keys: %w", err)
+	}
+	defer os.RemoveAll(home)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	args := []string{"--homedir", g.home, "--no-options", "--batch", "--no-tty", "--no-keyring", "--armor", "--output", "-", "--encrypt"}
-	for _, r := range recipients {
-		args = append(args, "--recipient-file", r.KeyFile)
+	args := []string{"--homedir", home, "--no-options", "--batch", "--no-tty", "--no-keyring", "--armor", "--output", "-"}
+	if len(files) > 1 {
+		// Key IDs would disclose blind-copied recipients to each other.
+		args = append(args, "--throw-keyids")
+	}
+	args = append(args, "--encrypt")
+	for _, file := range files {
+		args = append(args, "--recipient-file", file)
 	}
 	cmd := exec.CommandContext(ctx, g.binary, args...)
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "LC_ALL=C"}

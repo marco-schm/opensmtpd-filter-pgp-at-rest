@@ -18,11 +18,13 @@ type session struct {
 	inData     bool
 	finished   bool
 	tooBig     bool
+	exhausted  bool
 	failure    bool
 }
 
 type filter struct {
 	config   Config
+	buffered int // plaintext bytes held for all sessions
 	engine   cryptoEngine
 	sessions map[string]*session
 	out      *bufio.Writer
@@ -45,7 +47,7 @@ func (f *filter) register() error {
 	for _, line := range []string{
 		"register|report|smtp-in|tx-begin", "register|report|smtp-in|tx-rcpt",
 		"register|report|smtp-in|tx-reset", "register|report|smtp-in|link-disconnect",
-		"register|filter|smtp-in|data", "register|filter|smtp-in|data-line",
+		"register|filter|smtp-in|rcpt-to", "register|filter|smtp-in|data", "register|filter|smtp-in|data-line",
 		"register|filter|smtp-in|commit", "register|ready",
 	} {
 		if err := f.send("%s", line); err != nil {
@@ -53,6 +55,18 @@ func (f *filter) register() error {
 		}
 	}
 	return nil
+}
+
+func (f *filter) releaseData(s *session) {
+	f.buffered -= s.data.Len()
+	s.data = bytes.Buffer{}
+}
+
+func (f *filter) drop(sid string) {
+	if s := f.sessions[sid]; s != nil {
+		f.releaseData(s)
+		delete(f.sessions, sid)
+	}
 }
 
 func (f *filter) handle(line string) error {
@@ -68,10 +82,7 @@ func (f *filter) handle(line string) error {
 	case "report":
 		switch p[4] {
 		case "tx-begin":
-			delete(f.sessions, sid)
-			if len(f.sessions) >= f.config.MaxSessions {
-				return nil
-			}
+			f.drop(sid)
 			f.sessions[sid] = &session{recipients: make(map[string]bool)}
 		case "tx-rcpt":
 			if len(p) < 9 {
@@ -81,7 +92,7 @@ func (f *filter) handle(line string) error {
 				s.recipients[strings.ToLower(p[8])] = true
 			}
 		case "tx-reset", "link-disconnect":
-			delete(f.sessions, sid)
+			f.drop(sid)
 		}
 		return nil
 	case "filter":
@@ -91,10 +102,20 @@ func (f *filter) handle(line string) error {
 		token := p[6]
 		s := f.sessions[sid]
 		switch p[4] {
+		case "rcpt-to":
+			if len(p) < 8 {
+				return errors.New("malformed rcpt-to")
+			}
+			// Only this phase sees the address before smtpd truncates it.
+			if !unambiguousAddress(strings.Join(p[7:], "|")) {
+				return f.send("filter-result|%s|%s|reject|553 5.1.3 Fully qualified recipient address without source route required", sid, token)
+			}
+			return f.send("filter-result|%s|%s|proceed", sid, token)
 		case "data":
 			if s == nil || len(s.recipients) == 0 {
 				return f.send("filter-result|%s|%s|reject|451 4.3.0 Recipient state unavailable", sid, token)
 			}
+			s.targets = nil
 			protected, unprotected := 0, 0
 			addresses := make([]string, 0, len(s.recipients))
 			for address := range s.recipients {
@@ -109,9 +130,9 @@ func (f *filter) handle(line string) error {
 				}
 				if protect {
 					protected++
-					if !seenKeys[r.Fingerprint] {
+					if id := strings.ToUpper(r.Fingerprint); !seenKeys[id] {
 						s.targets = append(s.targets, r)
-						seenKeys[r.Fingerprint] = true
+						seenKeys[id] = true
 					}
 				} else {
 					unprotected++
@@ -128,7 +149,10 @@ func (f *filter) handle(line string) error {
 				return errors.New("malformed data-line")
 			}
 			if s == nil || !s.inData || s.finished {
-				return errors.New("missing transaction state")
+				// An earlier filter can deliver lines after the transaction
+				// ended. Exiting here would shut down smtpd. Nothing is
+				// emitted, and commit rejects without a finished state.
+				return nil
 			}
 			value := strings.Join(p[7:], "|")
 			if !s.protected {
@@ -141,18 +165,25 @@ func (f *filter) handle(line string) error {
 				if strings.Contains(value, "\r") {
 					s.failure = true
 				}
-				if strings.HasPrefix(value, "..") {
-					value = value[1:]
-				}
-				if s.data.Len()+len(value)+2 > f.config.MaxBytes {
+				value = strings.TrimPrefix(value, ".")
+				size := len(value) + 2
+				switch {
+				case s.failure || s.tooBig || s.exhausted:
+				case s.data.Len()+size > f.config.MaxBytes:
 					s.tooBig = true
-				} else if !s.tooBig {
+				case f.buffered+size > f.config.MaxBytes*f.config.MaxSessions:
+					s.exhausted = true
+				default:
 					s.data.WriteString(value)
 					s.data.WriteString("\r\n")
+					f.buffered += size
+					return nil
 				}
+				// The message is lost already, so do not hold its memory.
+				f.releaseData(s)
 				return nil
 			}
-			if !s.failure && !s.tooBig {
+			if !s.failure && !s.tooBig && !s.exhausted {
 				output, _, err := transform(s.data.Bytes(), s.targets, f.engine)
 				if err != nil {
 					s.failure = true
@@ -169,15 +200,15 @@ func (f *filter) handle(line string) error {
 					}
 				}
 			}
-			s.data.Reset()
+			f.releaseData(s)
 			s.finished = true
 			return f.send("filter-dataline|%s|%s|.", sid, token)
 		case "commit":
-			defer delete(f.sessions, sid)
+			defer f.drop(sid)
 			if s != nil && s.tooBig {
 				return f.send("filter-result|%s|%s|reject|552 5.3.4 Message exceeds encryption limit", sid, token)
 			}
-			if s == nil || !s.finished || s.failure || s.tooBig {
+			if s == nil || !s.finished || s.failure || s.exhausted {
 				return f.send("filter-result|%s|%s|reject|451 4.3.0 Encryption unavailable", sid, token)
 			}
 			return f.send("filter-result|%s|%s|proceed", sid, token)

@@ -4,7 +4,6 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"path/filepath"
 )
 
 func main() {
@@ -17,39 +16,37 @@ func main() {
 }
 
 func run(path string) error {
-	c, err := loadConfig(path)
+	c, engine, err := prepare(path)
 	if err != nil {
-		return fmt.Errorf("configuration error: %w", err)
-	}
-	home, err := os.MkdirTemp("", "pgp-at-rest-")
-	if err != nil {
-		return fmt.Errorf("cannot create GnuPG runtime directory: %w", err)
-	}
-	defer os.RemoveAll(home)
-	engine := cryptoEngine{binary: c.GPG, home: home}
-	index := 0
-	for address, key := range c.keys {
-		info, err := os.Lstat(key.KeyFile)
-		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 || info.Size() > 1<<20 {
-			return fmt.Errorf("unsafe key file for %s", address)
-		}
-		data, err := os.ReadFile(key.KeyFile)
-		if err != nil || len(data) == 0 || len(data) > 1<<20 {
-			return fmt.Errorf("cannot load key for %s", address)
-		}
-		copyPath := filepath.Join(home, fmt.Sprintf("recipient-%d.asc", index))
-		index++
-		if err := os.WriteFile(copyPath, data, 0600); err != nil {
-			return fmt.Errorf("cannot pin key for %s: %w", address, err)
-		}
-		key.KeyFile = copyPath
-		if err := engine.validateKey(key); err != nil {
-			return fmt.Errorf("key validation failed for %s: %w", address, err)
-		}
-		c.keys[address] = key
+		return err
 	}
 	if err := newFilter(c, engine, os.Stdout).run(os.Stdin); err != nil {
 		return fmt.Errorf("filter stopped: %w", err)
 	}
 	return nil
+}
+
+// prepare loads the configuration and validates and pins every recipient key.
+func prepare(path string) (Config, cryptoEngine, error) {
+	c, err := loadConfig(path)
+	if err != nil {
+		return c, cryptoEngine{}, fmt.Errorf("configuration error: %w", err)
+	}
+	engine := cryptoEngine{binary: c.GPG}
+	for address, key := range c.keys {
+		info, err := os.Lstat(key.KeyFile)
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 || info.Size() > 1<<20 {
+			return c, cryptoEngine{}, fmt.Errorf("unsafe key file for %s", address)
+		}
+		data, err := os.ReadFile(key.KeyFile)
+		if err != nil || len(data) == 0 || len(data) > 1<<20 {
+			return c, cryptoEngine{}, fmt.Errorf("cannot load key for %s", address)
+		}
+		key.key = data
+		if err := engine.validateKey(key); err != nil {
+			return c, cryptoEngine{}, fmt.Errorf("key validation failed for %s: %w", address, err)
+		}
+		c.keys[address] = key
+	}
+	return c, engine, nil
 }

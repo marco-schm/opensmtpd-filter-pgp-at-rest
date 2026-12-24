@@ -6,9 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"io"
 	"mime"
-	"mime/multipart"
 	"strings"
 )
 
@@ -65,68 +63,128 @@ func oneHeader(headers []header, name string) (string, error) {
 	return value, nil
 }
 
+// knownPreambles and knownPartHeaders list the fixed texts that common PGP/MIME
+// clients put outside the ciphertext. Any other text there could be cleartext.
+var knownPreambles = map[string]bool{
+	"": true,
+	"This is an OpenPGP/MIME encrypted message (RFC 4880 and 3156)": true,
+	"This is an OpenPGP/MIME encrypted message (RFC 2440 and 3156)": true,
+}
+
+var knownPartHeaders = map[string]map[string]bool{
+	"content-description": {
+		"pgp/mime version identification":  true,
+		"pgp/mime versions identification": true,
+		"openpgp encrypted message":        true,
+	},
+	"content-transfer-encoding": {"7bit": true, "8bit": true, "binary": true},
+}
+
+var knownFilenames = map[string]bool{"encrypted.asc": true, "msg.asc": true, "openpgp-encrypted-message.asc": true}
+
+// encryptedPGPMIME reports whether a message is PGP/MIME without any cleartext
+// outside the ciphertext. Everything else, including an unusual or malformed
+// encrypted message, is an ordinary message that the caller must encrypt.
 func encryptedPGPMIME(headers []header, body []byte) (bool, error) {
 	ct, err := oneHeader(headers, "content-type")
 	if err != nil {
 		return false, err
 	}
-	if ct == "" {
-		return false, nil
+	cte, err := oneHeader(headers, "content-transfer-encoding")
+	if err != nil {
+		return false, err
 	}
 	mt, params, err := mime.ParseMediaType(ct)
-	if err != nil {
-		return false, err
-	}
-	if !strings.EqualFold(mt, "multipart/encrypted") {
+	if err != nil || mt != "multipart/encrypted" || params["boundary"] == "" ||
+		!strings.EqualFold(params["protocol"], "application/pgp-encrypted") {
 		return false, nil
 	}
-	if !strings.EqualFold(params["protocol"], "application/pgp-encrypted") || params["boundary"] == "" {
-		return false, errors.New("unsupported or malformed encrypted MIME")
+	if cte != "" && !knownPartHeaders["content-transfer-encoding"][strings.ToLower(cte)] {
+		return false, nil
 	}
-	boundary := params["boundary"]
-	first := []byte("--" + boundary + "\r\n")
-	last := []byte("--" + boundary + "--")
-	start := bytes.Index(body, first)
-	end := bytes.LastIndex(body, last)
-	if start < 0 || end < start || len(bytes.TrimSpace(body[end+len(last):])) != 0 {
-		return false, errors.New("encrypted MIME has cleartext outside parts")
+	sections, ok := splitMIME(string(body), params["boundary"])
+	if !ok || !knownPreambles[strings.TrimSpace(sections[0])] || strings.TrimSpace(sections[3]) != "" {
+		return false, nil
 	}
-	preamble := bytes.TrimSpace(body[:start])
-	if len(preamble) != 0 && !bytes.Equal(preamble, []byte("This is an OpenPGP/MIME encrypted message (RFC 4880 and 3156)")) {
-		return false, errors.New("unrecognized encrypted MIME preamble")
+	control, ok := partContent(sections[1], "application/pgp-encrypted")
+	if !ok || strings.TrimSpace(control) != "Version: 1" {
+		return false, nil
 	}
-	mr := multipart.NewReader(bytes.NewReader(body), boundary)
-	p1, err := mr.NextPart()
+	armored, ok := partContent(sections[2], "application/octet-stream")
+	return ok && validateArmor([]byte(armored)) == nil, nil
+}
+
+// splitMIME returns preamble, two parts, and epilogue. It requires exactly two
+// opening delimiters followed by one closing delimiter.
+func splitMIME(body, boundary string) ([4]string, bool) {
+	var sections [4]string
+	section, start, pos := 0, 0, 0
+	for pos < len(body) {
+		next := len(body)
+		if i := strings.Index(body[pos:], "\r\n"); i >= 0 {
+			next = pos + i + 2
+		}
+		if line := body[pos:next]; strings.HasPrefix(line, "--"+boundary) {
+			want := "--" + boundary
+			if section == 2 {
+				want += "--"
+			}
+			if section > 2 || strings.TrimRight(line, " \t\r\n") != want {
+				return sections, false
+			}
+			sections[section] = body[start:pos]
+			section++
+			start = next
+		}
+		pos = next
+	}
+	sections[3] = body[start:]
+	return sections, section == 3
+}
+
+// partContent returns the body of a MIME part whose headers have the wanted
+// type and carry no text of the sender's choosing.
+func partContent(part, mediaType string) (string, bool) {
+	headers, content, err := parseMessage([]byte(part))
 	if err != nil {
-		return false, err
+		return "", false
 	}
-	c1, _, err := mime.ParseMediaType(p1.Header.Get("Content-Type"))
-	if err != nil || c1 != "application/pgp-encrypted" {
-		return false, errors.New("invalid PGP control part")
+	seen := make(map[string]bool)
+	for _, h := range headers {
+		if seen[h.name] {
+			return "", false
+		}
+		seen[h.name] = true
+		switch h.name {
+		case "content-type", "content-disposition":
+			// ParseMediaType also accepts a disposition.
+			mt, params, err := mime.ParseMediaType(h.value)
+			if err != nil {
+				return "", false
+			}
+			param := "name"
+			if h.name == "content-type" {
+				if mt != mediaType {
+					return "", false
+				}
+			} else {
+				param = "filename"
+				if mt != "inline" && mt != "attachment" {
+					return "", false
+				}
+			}
+			for name, value := range params {
+				if name != param || !knownFilenames[strings.ToLower(value)] {
+					return "", false
+				}
+			}
+		default:
+			if !knownPartHeaders[h.name][strings.ToLower(h.value)] {
+				return "", false
+			}
+		}
 	}
-	v, err := io.ReadAll(io.LimitReader(p1, 1024))
-	if err != nil || strings.TrimSpace(string(v)) != "Version: 1" {
-		return false, errors.New("invalid PGP control data")
-	}
-	p2, err := mr.NextPart()
-	if err != nil {
-		return false, err
-	}
-	c2, _, err := mime.ParseMediaType(p2.Header.Get("Content-Type"))
-	if err != nil || c2 != "application/octet-stream" {
-		return false, errors.New("invalid encrypted data part")
-	}
-	armored, err := io.ReadAll(p2)
-	if err != nil {
-		return false, err
-	}
-	if _, err := mr.NextPart(); err != io.EOF {
-		return false, errors.New("extra encrypted MIME part")
-	}
-	if err := validateArmor(armored); err != nil {
-		return false, err
-	}
-	return true, nil
+	return string(content), seen["content-type"]
 }
 
 func validateArmor(data []byte) error {
@@ -135,24 +193,19 @@ func validateArmor(data []byte) error {
 	if !strings.HasPrefix(s, begin) || !strings.HasSuffix(s, end) {
 		return errors.New("invalid PGP armor")
 	}
-	inside := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(s, begin), end))
-	lines := strings.Split(strings.ReplaceAll(inside, "\r\n", "\n"), "\n")
+	inside := strings.TrimSuffix(strings.TrimPrefix(s, begin), end)
+	lines := strings.Split(strings.TrimSpace(strings.ReplaceAll(inside, "\r\n", "\n")), "\n")
+	// Only the last line may be a checksum: "=" and four base64 characters.
+	if last := strings.TrimSpace(lines[len(lines)-1]); strings.HasPrefix(last, "=") {
+		if _, err := base64.StdEncoding.DecodeString(last[1:]); err != nil || len(last) != 5 {
+			return errors.New("invalid PGP armor checksum")
+		}
+		lines = lines[:len(lines)-1]
+	}
 	var encoded strings.Builder
-	started := false
 	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			started = true
-			continue
-		}
-		if !started && strings.Contains(line, ":") {
-			return errors.New("unsupported cleartext PGP armor header")
-		}
-		if strings.HasPrefix(line, "=") {
-			continue
-		}
-		started = true
-		encoded.WriteString(line)
+		// Armor headers and any other text are not valid base64.
+		encoded.WriteString(strings.TrimSpace(line))
 	}
 	decoded, err := base64.StdEncoding.DecodeString(encoded.String())
 	if err != nil || len(decoded) < 16 {
@@ -284,17 +337,42 @@ func validatePackets(data []byte) error {
 	return errors.New("OpenPGP encrypted data packet missing")
 }
 
-func addHP(contentType string) (string, error) {
-	if contentType == "" {
-		return "text/plain; charset=us-ascii; hp=cipher; protected-headers=v1", nil
+// addHP returns the content type with protected-header parameters. It appends
+// them to the original text, because re-encoding could alter a boundary and
+// common malformed values must not make mail undeliverable.
+func addHP(contentType string) string {
+	const signals = "; hp=cipher; protected-headers=v1"
+	contentType = strings.TrimRight(contentType, "; \t\r\n")
+	if strings.TrimSpace(contentType) == "" {
+		return "text/plain; charset=us-ascii" + signals
 	}
 	mt, params, err := mime.ParseMediaType(contentType)
-	if err != nil {
-		return "", err
+	_, hasHP := params["hp"]
+	_, hasPH := params["protected-headers"]
+	if err == nil && (hasHP || hasPH) {
+		params["hp"] = "cipher"
+		params["protected-headers"] = "v1"
+		if formatted := mime.FormatMediaType(mt, params); formatted != "" {
+			return formatted
+		}
 	}
-	params["hp"] = "cipher"
-	params["protected-headers"] = "v1"
-	return mime.FormatMediaType(mt, params), nil
+	return contentType + signals
+}
+
+// visibleHeader lists the fields that routing, loop detection, threading, and
+// mail sorting need in cleartext. All others may repeat message content, as
+// spam reports do, and appear only inside the encrypted part.
+func visibleHeader(name string) bool {
+	switch name {
+	case "from", "sender", "reply-to", "to", "cc", "date", "message-id", "in-reply-to", "references",
+		"received", "return-path", "delivered-to", "x-original-to", "envelope-to", "x-loop",
+		"resent-from", "resent-sender", "resent-to", "resent-cc", "resent-date", "resent-message-id",
+		"authentication-results", "arc-authentication-results", "received-spf",
+		"auto-submitted", "precedence",
+		"x-spam", "x-spam-flag", "x-spam-level", "x-spam-score", "x-spam-status":
+		return true
+	}
+	return strings.HasPrefix(name, "list-")
 }
 
 func transform(raw []byte, recipients []Recipient, engine cryptoEngine) ([]byte, bool, error) {
@@ -327,10 +405,7 @@ func transform(raw []byte, recipients []Recipient, engine cryptoEngine) ([]byte,
 	if err != nil {
 		return nil, false, err
 	}
-	hpCT, err := addHP(ct)
-	if err != nil {
-		return nil, false, err
-	}
+	hpCT := addHP(ct)
 	var inner, outer bytes.Buffer
 	var haveCT, haveSubject bool
 	for _, h := range headers {
@@ -342,16 +417,13 @@ func transform(raw []byte, recipients []Recipient, engine cryptoEngine) ([]byte,
 			haveSubject = true
 			inner.WriteString(h.raw + "\r\n")
 			outer.WriteString("Subject: [...]\r\n")
-		case "comments", "keywords", "thread-topic", "x-original-subject", "x-subject", "dkim-signature", "arc-message-signature", "arc-seal":
-			// These fields can repeat the subject or become invalid after rewriting.
-			inner.WriteString(h.raw + "\r\n")
+		case "bcc", "resent-bcc":
+			// smtpd cannot strip these once they are encrypted.
 		default:
-			if h.name != "mime-version" && !strings.HasPrefix(h.name, "content-") {
+			inner.WriteString(h.raw + "\r\n")
+			if visibleHeader(h.name) {
 				outer.WriteString(h.raw + "\r\n")
-				inner.WriteString(h.raw + "\r\n")
 				inner.WriteString("HP-Outer: " + h.raw + "\r\n")
-			} else {
-				inner.WriteString(h.raw + "\r\n")
 			}
 		}
 	}
